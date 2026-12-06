@@ -233,7 +233,8 @@ function normalizar(d) {
     fijos: arr(d.fijos).filter(f => f.id).map(f => ({ ...f, id: String(f.id) })),
     plan: arr(d.plan).filter(p => p.id).map(p => ({ ...p, id: String(p.id), fecha: String(p.fecha).slice(0, 10), monto: num(p.monto), hecho: bool(p.hecho), tipo: /entra/i.test(p.tipo) ? 'entra' : 'sale' })),
     categorias: arr(d.categorias).filter(c => c.nombre),
-    movimientos: arr(d.movimientos).filter(m => m.id).map(m => ({ ...m, id: String(m.id), fecha: String(m.fecha).slice(0, 10), monto: num(m.monto), extra: bool(m.extra), fijo: m.fijo ? String(m.fijo) : '' }))
+    movimientos: arr(d.movimientos).filter(m => m.id).map(m => ({ ...m, id: String(m.id), fecha: String(m.fecha).slice(0, 10), monto: num(m.monto), extra: bool(m.extra), fijo: m.fijo ? String(m.fijo) : '' })),
+    version: num(d.version) || 0
   };
 }
 
@@ -252,6 +253,19 @@ const cuenta = id => db.cuentas.find(c => c.id === id);
 const nombre = id => cuenta(id)?.nombre || id || '';
 const deTipo = (...tipos) => db.cuentas.filter(c => tipos.includes(c.tipo)).sort((a, b) => num(a.orden) - num(b.orden));
 const cats = tipo => db.categorias.filter(c => c.tipo === tipo).sort((a, b) => num(a.orden) - num(b.orden)).map(c => c.nombre);
+const visible = m => m.tipo !== 'marca' && m.tipo !== 'corte';
+const scriptViejo = () => cfg.url && db.version < 2;
+const nuevoMov = (x) => ({ id: uid(), fecha: iso(today()), monto: 0, categoria: '', origen: '', destino: '', nota: '', extra: false, fijo: '', creado: new Date().toISOString(), ...x });
+// Último "pago del corte" capturado para una tarjeta dentro del ciclo que termina en v, y lo que falta cubrir de él.
+function corteVigente(c, v) {
+  const dia = num(c.dia_pago); if (!dia) return null;
+  const desde = vencAnterior(dia, v);
+  const k = db.movimientos.filter(m => m.tipo === 'corte' && m.destino === c.id && entre(desde, v, m.fecha))
+    .sort((a, b) => (b.fecha + b.creado).localeCompare(a.fecha + a.creado))[0];
+  if (!k) return null;
+  const pagado = db.movimientos.filter(m => m.tipo === 'pago' && m.destino === c.id && m.fecha >= k.fecha && m.fecha <= iso(v)).reduce((s, m) => s + num(m.monto), 0);
+  return { monto: num(k.monto), falta: Math.max(0, num(k.monto) - pagado), fecha: v };
+}
 const fijoActivo = f => !(f.activo === false || /^(false|0|no)$/i.test(String(f.activo ?? '')));
 
 /* ---------- cálculos ---------- */
@@ -290,6 +304,8 @@ function compromisos() {
     const dia = num(c.dia_pago); if (!dia) continue;
     const v = proxVencimiento(dia, t); if (v > corte) continue;
     if (db.movimientos.some(m => m.tipo === 'marca' && m.destino === c.id && entre(vencAnterior(dia, v), v, m.fecha))) continue;
+    const k = c.tipo === 'tarjeta' ? corteVigente(c, v) : null;
+    if (k) { if (k.falta > 0.5) lista.push({ nombre: c.nombre, monto: Math.min(k.falta, saldo), fecha: v, cuenta: c.id }); continue; }
     const cuota = num(c.cuota);
     if (cuota) {
       const ya = db.movimientos.some(m => m.tipo === 'pago' && m.destino === c.id && entre(vencAnterior(dia, v), v, m.fecha));
@@ -376,7 +392,7 @@ function vistaHoy() {
     off += C * s.v / total; return el;
   }).join('');
   const corteTxt = `${corte.getDate()} ${MES[corte.getMonth()].slice(0, 3)}`;
-  const recientes = db.movimientos.filter(m => m.tipo !== 'marca').sort((a, b) => (b.fecha + b.creado).localeCompare(a.fecha + a.creado)).slice(0, 4);
+  const recientes = db.movimientos.filter(visible).sort((a, b) => (b.fecha + b.creado).localeCompare(a.fecha + a.creado)).slice(0, 4);
   const pend = pendientes();
   return cabecera('Hoy', fechaCorta(today())) + `
   <section class="card">
@@ -405,7 +421,7 @@ function vistaMovs() {
   const t = today();
   const lunes = addDays(t, -((t.getDay() + 6) % 7));
   const desde = filtro.periodo === 'semana' ? iso(lunes) : filtro.periodo === 'mes' ? iso(new Date(t.getFullYear(), t.getMonth(), 1)) : '0000';
-  const ms = db.movimientos.filter(m => m.tipo !== 'marca' && m.fecha >= desde
+  const ms = db.movimientos.filter(m => visible(m) && m.fecha >= desde
     && (!filtro.cat || m.categoria === filtro.cat)
     && (!filtro.met || m.origen === filtro.met || m.destino === filtro.met))
     .sort((a, b) => (b.fecha + b.creado).localeCompare(a.fecha + a.creado));
@@ -481,22 +497,28 @@ function vistaCuentas() {
     if (c.vence) { const u = urgencia(parse(c.vence)); p.push(u.txt === 'Vencido' || u.txt === 'Hoy' ? u.txt : 'vence ' + u.txt); }
     if (num(c.dia_pago)) p.push(`pago día ${num(c.dia_pago)}`);
     if (num(c.cuota)) p.push(`cuota ${money(num(c.cuota))}`);
+    if (c.tipo === 'tarjeta' && num(c.dia_pago)) {
+      const k = corteVigente(c, proxVencimiento(num(c.dia_pago), t));
+      if (k) p.push(k.falta > 0.5 ? `al corte ${money(k.falta)}` : 'corte cubierto');
+    }
+    if (num(c.tasa)) p.push(`${num(c.tasa)}% anual ≈ ${money(Math.max(0, bal[c.id]) * num(c.tasa) / 1200)}/mes`);
     return p.join(' · ');
   };
   return cabecera('Cuentas', `Deuda total <span class="num">${money(totalDeuda)}</span>`) + `
+  <button class="btn block" data-act="actualizar" style="font-size:15px;height:46px;margin-top:4px">Actualizar saldos</button>
   <div class="h2">Dinero disponible</div>
   <section class="card" style="padding:4px 16px">${deTipo('activo').map(c => `
     <div class="row"><div class="grow"><div class="t">${esc(c.nombre)}</div></div><div class="amt num">${money(bal[c.id])}</div>
     <button class="btn" data-ajustar="${esc(c.id)}">Ajustar</button></div>`).join('')}</section>
   <div class="h2">Tarjetas</div>
   <section class="card" style="padding:4px 16px">${deTipo('tarjeta').map(c => `
-    <div class="row"><div class="grow"><div class="t">${esc(c.nombre)}</div><div class="s">${esc(infoDeuda(c)) || 'sin día de pago'}</div></div>
+    <div class="row"><div class="grow"><div class="t">${esc(c.nombre)}</div><div class="s" style="white-space:normal">${esc(infoDeuda(c)) || 'sin día de pago'}</div></div>
     <div class="amt num ${bal[c.id] > 0 ? 'neg' : ''}">${money(bal[c.id])}</div><button class="btn" data-pagar="${esc(c.id)}" data-monto="${Math.max(0, bal[c.id])}">Pagar</button></div>`).join('')}</section>
   <div class="h2">Deudas</div>
   <section class="card" style="padding:4px 16px">${deudas.map(c => {
     const base = num(c.saldo_inicial) + cargos[c.id], pct = base > 0 ? Math.min(1, Math.max(0, pagado[c.id] / base)) : 0;
     return `<div class="row" style="display:block"><div style="display:flex;align-items:center;gap:12px">
-      <div class="grow"><div class="t">${esc(c.nombre)}</div><div class="s">${esc(infoDeuda(c)) || `${Math.round(pct * 100)}% pagado`}</div></div>
+      <div class="grow"><div class="t">${esc(c.nombre)}</div><div class="s" style="white-space:normal">${esc(infoDeuda(c)) || `${Math.round(pct * 100)}% pagado`}</div></div>
       <div class="amt num">${money(Math.max(0, bal[c.id]))}</div><button class="btn" data-pagar="${esc(c.id)}" data-monto="${num(c.cuota) || Math.max(0, bal[c.id])}">Pagar</button></div>
       <div class="bar"><i style="width:${(pct * 100).toFixed(1)}%"></i></div></div>`;
   }).join('')}</section>
@@ -511,7 +533,8 @@ function vistaCuentas() {
     const ok = fijoPagado(f, v);
     return `<div class="row"><div class="grow"><div class="t">${esc(f.concepto)}</div><div class="s">día ${num(f.dia)} · ${esc(nombre(f.origen))}</div></div>
       <div class="amt num">${money(num(f.monto))}</div>${ok ? '<span class="pill green">Pagado</span>' : `<button class="btn" data-fijo-pagar="${esc(f.id)}">Registrar</button>`}</div>`;
-  }).join('') || '<div class="empty">Agrega pagos fijos en la hoja Fijos</div>'}</section>`;
+  }).join('') || '<div class="empty">Agrega pagos fijos en la hoja Fijos</div>'}</section>
+  <button class="btn block" data-act="categorias" style="font-size:15px;height:46px;margin-top:18px">Categorías de gastos e ingresos</button>`;
 }
 
 function vistaPlan() {
@@ -809,6 +832,85 @@ function hojaAjuste(id) {
     };
   });
 }
+function hojaActualizar() {
+  const { bal } = calcular(), t = today();
+  const campo = (c, k, label, ph, val = '') => `<label>${label}</label><input inputmode="decimal" class="num" data-up="${esc(c.id)}" data-k="${k}" placeholder="${ph}" value="${val}">`;
+  const grupo = (titulo, lista, f) => lista.length ? `<div class="h2" style="margin-top:18px">${titulo}</div><div class="form" style="margin-top:-10px">${lista.map(f).join('')}</div>` : '';
+  const sal = c => Math.round(bal[c.id] * 100) / 100;
+  abrirHoja(`<div class="sheet-title">Actualizar saldos</div>
+    <div class="help">Escribe lo que te marca cada banco. Deja vacío lo que no cambió. Las diferencias se guardan como ajustes.</div>
+    ${grupo('Dinero disponible', deTipo('activo'), c => campo(c, 'saldo', `${esc(c.nombre)} · hoy ${money(bal[c.id])}`, sal(c)))}
+    ${grupo('Tarjetas', deTipo('tarjeta'), c => {
+      const k = num(c.dia_pago) ? corteVigente(c, proxVencimiento(num(c.dia_pago), t)) : null;
+      return `<div style="font-size:15px;font-weight:600;margin:16px 2px 0">${esc(c.nombre)}${num(c.dia_pago) ? `<span class="muted" style="font-weight:400"> · pago día ${num(c.dia_pago)}</span>` : ''}</div>`
+        + campo(c, 'saldo', `Saldo total · hoy ${money(bal[c.id])}`, sal(c))
+        + campo(c, 'corte', 'Pago para no generar intereses', k ? k.monto : '');
+    })}
+    ${grupo('Deudas', deTipo('deuda'), c => `<div style="font-size:15px;font-weight:600;margin:16px 2px 0">${esc(c.nombre)}</div>`
+      + campo(c, 'saldo', `Saldo pendiente · hoy ${money(Math.max(0, bal[c.id]))}`, sal(c))
+      + campo(c, 'tasa', 'Tasa de interés anual %', '', num(c.tasa) || ''))}
+    ${scriptViejo() ? '<div class="help" style="margin-top:12px;color:var(--amber)">La tasa de interés necesita la versión nueva del script de Google. Los saldos sí se guardan.</div>' : ''}
+    <div class="save-bar"><div class="err" id="up-err"></div><button class="btn primary block" data-ok>Guardar</button></div>`, sh => {
+    sh.querySelector('[data-ok]').onclick = () => {
+      const cambios = [], nombres = new Set();
+      sh.querySelectorAll('[data-up]').forEach(inp => {
+        const v = inp.value.trim(), id = inp.dataset.up, k = inp.dataset.k, c = cuenta(id);
+        if (v === '') return;
+        const n = Math.round(num(v.replace(/[$,\s]/g, '')) * 100) / 100;
+        if (k === 'saldo') {
+          const delta = Math.round((n - bal[id]) * 100) / 100;
+          if (Math.abs(delta) >= 0.01) { cambios.push({ op: 'add', mov: nuevoMov({ tipo: 'ajuste', monto: delta, categoria: 'Ajuste', destino: id }) }); nombres.add(c.nombre); }
+        } else if (k === 'corte') {
+          const prev = num(c.dia_pago) ? corteVigente(c, proxVencimiento(num(c.dia_pago), t)) : null;
+          if (!prev || Math.abs(prev.monto - n) >= 0.01) { cambios.push({ op: 'add', mov: nuevoMov({ tipo: 'corte', monto: n, destino: id, nota: 'Pago para no generar intereses' }) }); nombres.add(c.nombre); }
+        } else if (k === 'tasa' && n !== num(c.tasa)) { cambios.push({ op: 'cuenta', id, campos: { tasa: n } }); nombres.add(c.nombre); }
+      });
+      if (!cambios.length) { cerrarHoja(); toast('Sin cambios'); return; }
+      aplicarVarios(cambios);
+      cerrarHoja(); toast(`Actualizado: ${[...nombres].join(', ')}`);
+    };
+  });
+}
+let catTipo = 'gasto';
+function hojaCategorias() {
+  const lista = cats(catTipo);
+  const usos = n => db.movimientos.filter(m => m.categoria === n && m.tipo === catTipo).length;
+  abrirHoja(`<div class="sheet-title">Categorías</div>
+    <div class="seg-ctl" style="margin:10px 0 6px">${[['gasto', 'Gastos'], ['ingreso', 'Ingresos']].map(([k, l]) => `<button data-ct="${k}" class="${catTipo === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div class="help">Toca un nombre para cambiarlo; los movimientos que ya la usan se renombran también.</div>
+    ${scriptViejo() ? '<div class="help" style="margin-top:8px;color:var(--amber)">Para guardar categorías en Google Sheets primero actualiza el script (ver LEEME).</div>' : ''}
+    <div class="form" style="margin-top:6px">${lista.map(n => { const u = usos(n); return `<div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+      <input data-cren="${esc(n)}" value="${esc(n)}" autocomplete="off" style="flex:1">
+      <button class="btn danger" data-cdel="${esc(n)}" data-usos="${u}" style="height:46px">Quitar</button></div>`; }).join('')}
+      <div style="display:flex;gap:8px;align-items:center;margin-top:16px">
+      <input data-cnueva placeholder="Nueva categoría" autocomplete="off" enterkeyhint="done" style="flex:1">
+      <button class="btn primary" data-cadd style="height:46px">Agregar</button></div></div>
+    <div class="err" id="cat-err" style="margin-top:8px"></div>`, sh => {
+    const err = m => { sh.querySelector('#cat-err').textContent = m; };
+    const existe = n => cats(catTipo).some(x => x.toLowerCase() === n.toLowerCase());
+    const reabrir = () => { const y = sh.scrollTop; hojaCategorias(); $('#sheet').scrollTop = y; };
+    sh.querySelectorAll('[data-ct]').forEach(b => b.onclick = () => { catTipo = b.dataset.ct; reabrir(); });
+    const agregar = () => {
+      const n = sh.querySelector('[data-cnueva]').value.trim();
+      if (!n) return err('Escribe el nombre');
+      if (existe(n)) return err('Esa categoría ya existe');
+      aplicar({ op: 'cat', accion: 'add', tipo: catTipo, nombre: n }); toast(`Categoría “${n}” agregada`); reabrir();
+    };
+    sh.querySelector('[data-cadd]').onclick = agregar;
+    sh.querySelector('[data-cnueva]').onkeydown = e => { if (e.key === 'Enter') agregar(); };
+    sh.querySelectorAll('[data-cren]').forEach(inp => inp.onchange = () => {
+      const viejo = inp.dataset.cren, n = inp.value.trim();
+      if (!n || n === viejo) { inp.value = viejo; return; }
+      if (existe(n)) { inp.value = viejo; return err('Ya hay una categoría con ese nombre'); }
+      aplicar({ op: 'cat', accion: 'ren', tipo: catTipo, nombre: viejo, nuevo: n }); toast(`Renombrada a “${n}”`); reabrir();
+    });
+    sh.querySelectorAll('[data-cdel]').forEach(b => b.onclick = () => {
+      const n = b.dataset.cdel;
+      if (b.dataset.armado !== '1') { b.dataset.armado = '1'; b.textContent = '¿Seguro?'; if (+b.dataset.usos) err(`“${n}” tiene ${b.dataset.usos} movimientos; los conservan con ese nombre.`); return; }
+      aplicar({ op: 'cat', accion: 'del', tipo: catTipo, nombre: n }); toast(`Categoría “${n}” quitada`); reabrir();
+    });
+  });
+}
 function hojaAjustes() {
   abrirHoja(`<div class="sheet-title">Ajustes</div>
     <div class="help">Conecta tu Google Sheet para guardar todo en la nube. Sin conexión, los datos se quedan solo en este iPhone.</div>
@@ -821,11 +923,17 @@ function hojaAjustes() {
     <div class="switch ${cfg.klein ? 'on' : ''}" data-klein role="switch" aria-checked="${!!cfg.klein}" style="margin-top:14px">
       <div><div style="font-size:15px">Contar el pago de Klein</div><div class="help">Suma $5,000 por cada sábado antes de la próxima quincena</div></div><span class="k"></span></div>
     <div style="display:flex;gap:10px;margin-top:8px">
+      <button class="btn block" data-upd style="font-size:15px">Actualizar saldos</button>
+      <button class="btn block" data-cats style="font-size:15px">Categorías</button>
+    </div>
+    <div style="display:flex;gap:10px;margin-top:8px">
       <button class="btn block" data-csv style="font-size:15px">Exportar CSV</button>
       ${cfg.url ? '<button class="btn block danger" data-desc style="font-size:15px">Desconectar</button>' : ''}
     </div>`, sh => {
     sh.querySelector('[data-klein]').onclick = e => { cfg.klein = !cfg.klein; guardar(); e.currentTarget.classList.toggle('on', cfg.klein); render(); };
     sh.querySelector('[data-csv]').onclick = exportarCSV;
+    sh.querySelector('[data-upd]').onclick = () => { cerrarHoja(); setTimeout(hojaActualizar, 180); };
+    sh.querySelector('[data-cats]').onclick = () => { cerrarHoja(); setTimeout(hojaCategorias, 180); };
     const dsc = sh.querySelector('[data-desc]');
     if (dsc) dsc.onclick = () => { cfg.url = ''; cfg.pin = ''; queue = []; sync.estado = 'local'; guardar(); cerrarHoja(); render(); toast('Desconectado'); };
     sh.querySelector('[data-conectar]').onclick = async e => {
@@ -858,12 +966,23 @@ function aplicarLocal(op) {
   if (op.op === 'plan') { const p = db.plan.find(x => x.id === op.id); if (p) p.hecho = op.hecho; return; }
   if (op.op === 'add' && !db.movimientos.some(m => m.id === op.mov.id)) db.movimientos.push({ ...op.mov });
   if (op.op === 'del') db.movimientos = db.movimientos.filter(m => m.id !== op.id);
+  if (op.op === 'cuenta') { const c = cuenta(op.id); if (c) Object.assign(c, op.campos); }
+  if (op.op === 'cat') {
+    const i = db.categorias.findIndex(c => c.nombre === op.nombre && c.tipo === op.tipo);
+    if (op.accion === 'add' && i === -1) db.categorias.push({ nombre: op.nombre, tipo: op.tipo, orden: db.categorias.reduce((m, c) => Math.max(m, num(c.orden)), 0) + 1 });
+    if (op.accion === 'ren' && i > -1) {
+      db.categorias[i] = { ...db.categorias[i], nombre: op.nuevo };
+      db.movimientos.forEach(m => { if (m.categoria === op.nombre && m.tipo === op.tipo) m.categoria = op.nuevo; });
+    }
+    if (op.accion === 'del' && i > -1) db.categorias.splice(i, 1);
+  }
 }
-function aplicar(op) {
-  aplicarLocal(op);
-  if (cfg.url) { queue.push(op); sync.estado = 'wait'; }
+function aplicarVarios(ops) {
+  ops.forEach(aplicarLocal);
+  if (cfg.url) { queue.push(...ops); sync.estado = 'wait'; }
   guardar(); render(); subir();
 }
+const aplicar = op => aplicarVarios([op]);
 async function llamar(body, url = cfg.url, pin = cfg.pin) {
   const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 25000);
   try {
@@ -908,6 +1027,8 @@ $('#app').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   const d = b.dataset;
   if (d.act === 'ajustes') return hojaAjustes();
+  if (d.act === 'actualizar') return hojaActualizar();
+  if (d.act === 'categorias') return hojaCategorias();
   if (d.tabGo) return irA(d.tabGo);
   if (d.mov) return hojaMovimiento(d.mov);
   if (d.per) { filtro.periodo = d.per; return render(); }
